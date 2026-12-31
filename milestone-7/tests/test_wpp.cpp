@@ -38,7 +38,7 @@ static void* phone(void*) {
 
 // The phone closes its write side after the start response. Leave its read side
 // open so the real handshake can write the request (and, in mode 2, AP info).
-static void checkClose(const ApInfo& ap, int mode, bool ack, bool askInfo, bool expectAckOnly) {
+static WifiStartClose checkClose(const ApInfo& ap, int mode, bool ack, bool askInfo) {
     int sv[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
     if (ack) {
@@ -52,11 +52,68 @@ static void checkClose(const ApInfo& ap, int mode, bool ack, bool askInfo, bool 
         assert(write(sv[1], &f[0], f.size()) == (ssize_t)f.size());
     }
     assert(shutdown(sv[1], SHUT_WR) == 0);
-    bool ackOnly = !expectAckOnly;
-    assert(runWirelessHandshake(sv[0], ap, 52770, 2000, mode, &ackOnly) == ack);
-    assert(ackOnly == expectAckOnly);
+    WifiStartClose closed = kStartAckOnly;
+    assert(runWirelessHandshake(sv[0], ap, 52770, 2000, mode, &closed) == ack);
     close(sv[0]);
     close(sv[1]);
+    return closed;
+}
+
+static void checkJoinWait(const ApInfo& ap) {
+    const WifiStartClose legacy = checkClose(ap, 0, true, false);
+    const WifiStartClose proactive = checkClose(ap, 2, true, false);
+    assert(legacy == kStartAckOnly && proactive == kStartAckWithInfo);
+    assert(checkClose(ap, 0, true, true) == kStartAckWithInfo);
+    assert(checkClose(ap, 2, false, false) == kNoStartClose);
+
+    typedef WifiJoinWait Join;
+    Join join;
+    // The first link completes before the close. Only a subsequent completion
+    // breaks the wait. The next offer includes AP details and can also be retried.
+    join.begin(true, 0, legacy, 1);
+    assert(join.poll(1, false, false, false) == Join::Waiting);
+    assert(join.poll(2, false, false, false) == Join::Retry);
+    join.begin(true, 2, proactive, 2);
+    assert(join.poll(3, false, false, false) == Join::Retry);
+
+    // Repeated links must eventually reach ordinary recovery, even if the
+    // phone goes back through legacy mode. A real timeout re-arms the policy.
+    join.begin(true, 0, legacy, 3);
+    assert(join.poll(4, false, false, false) == Join::Waiting);
+    assert(join.poll(4, false, false, true) == Join::TimedOut);
+    join.begin(true, 2, proactive, 4);
+    assert(join.poll(5, false, false, false) == Join::Retry);
+    join.begin(true, 2, proactive, 5);
+    assert(join.poll(6, false, false, false) == Join::Waiting);
+    assert(join.poll(6, true, false, true) == Join::Connected);
+
+    // The final poll still sees an incoming retry. TCP or USB takes precedence.
+    join.begin(true, 2, proactive, 6);
+    assert(join.poll(7, false, false, true) == Join::Retry);
+    join.begin(true, 0, legacy, 7);
+    assert(join.poll(8, true, false, false) == Join::Connected);
+    join.begin(true, 2, proactive, 8);
+    assert(join.poll(9, false, true, false) == Join::Usb);
+
+    // Pinned modes, explicit success, and solicited AP info keep the full wait.
+    join.begin(false, 2, proactive, 9);
+    assert(join.poll(10, false, false, false) == Join::Waiting);
+    join.begin(false, 0, legacy, 10);
+    assert(join.poll(11, false, false, false) == Join::Waiting);
+    join.begin(true, 2, kNoStartClose, 11);
+    assert(join.poll(12, false, false, false) == Join::Waiting);
+    join.begin(true, 1, legacy, 12);
+    assert(join.poll(13, false, false, false) == Join::Waiting);
+    join.begin(true, 0, kStartAckWithInfo, 13);
+    assert(join.poll(14, false, false, false) == Join::Waiting);
+    assert(join.poll(14, false, false, true) == Join::TimedOut);
+
+    // A session can also start between two attempts, outside the wait loop.
+    join.begin(true, 2, proactive, 14);
+    assert(join.poll(15, false, false, false) == Join::Retry);
+    join.reset();
+    join.begin(true, 2, proactive, 15);
+    assert(join.poll(16, false, false, false) == Join::Retry);
 }
 
 int main() {
@@ -74,15 +131,13 @@ int main() {
     int sv[2]; assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
     g_fd = sv[1];
     pthread_t t; pthread_create(&t, NULL, phone, NULL);
-    bool ok = runWirelessHandshake(sv[0], ap, 52770, 2000);
+    WifiStartClose closed = kStartAckOnly;
+    bool ok = runWirelessHandshake(sv[0], ap, 52770, 2000, 0, &closed);
     pthread_join(t, NULL);
-    assert(ok);
+    assert(ok && closed == kNoStartClose);
     close(sv[0]);
     close(sv[1]);
-    checkClose(ap, 0, true, false, true);    // #427: cached credentials can still succeed
-    checkClose(ap, 0, true, true, false);    // answered a WifiInfoRequest
-    checkClose(ap, 2, true, false, false);   // already sent AP info
-    checkClose(ap, 2, false, false, false);  // no start ACK
+    checkJoinWait(ap);
     printf("test_wpp OK\n");
     return 0;
 }

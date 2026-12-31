@@ -75,14 +75,59 @@ extern const size_t kApCfgPathCount;
 // Env overrides: NBT_AP_IP, NBT_AP_BSSID.
 void fillApNetworkInfo(const char* ifname, ApInfo& ap);
 
+// Only a Bluetooth close after a successful start response can indicate a retry.
+// A WifiConnectStatus or an open link is a different outcome, even in mode 2.
+enum WifiStartClose { kNoStartClose, kStartAckOnly, kStartAckWithInfo };
+
 // Blocking handshake on an already-open RFCOMM stream (fd). True includes a phone
-// closing Bluetooth after accepting the start. ackOnly reports that close when
-// no AP info was sent (the phone may have it cached). timeout_ms bounds each read wait.
+// closing Bluetooth after accepting the start. timeout_ms bounds each read wait.
 //   mode 0 = legacy (WifiStartRequest, then answer WifiInfoRequest)           -- what WAAD does
 //   mode 1 = version-first (empty WifiVersionRequest, then WifiStartRequest)  -- what openauto does
 //   mode 2 = proactive (WifiStartRequest, then WifiInfoResponse without waiting for the request)
 bool runWirelessHandshake(int fd, const ApInfo& ap, uint16_t port, int timeout_ms, int mode = 0,
-                          bool* ackOnly = NULL);
+                          WifiStartClose* closed = NULL);
+
+// One policy per wireless thread. A phone may retry over SPP instead of completing
+// TCP, even after a proactive offer. Give each fallback one early retry before
+// the normal timeout, so repeated SPP links cannot suppress recovery forever.
+class WifiJoinWait {
+public:
+    enum Result { Waiting, Connected, Usb, Retry, TimedOut };
+    WifiJoinWait() { reset(); }
+
+    void reset() {
+        atClose_ = 0;
+        offer_ = kNoStartClose;
+        legacyUsed_ = proactiveUsed_ = false;
+    }
+
+    void begin(bool automatic, int mode, WifiStartClose closed, unsigned completions) {
+        atClose_ = completions;
+        offer_ = kNoStartClose;
+        if (!automatic) return;
+        if (mode == 0 && closed == kStartAckOnly && !legacyUsed_) offer_ = closed;
+        if (mode == 2 && closed == kStartAckWithInfo && !proactiveUsed_) offer_ = closed;
+    }
+
+    Result poll(unsigned completions, bool connected, bool usb, bool expired) {
+        // A cached Wi-Fi join (#427) wins even if SPP reopened in the same poll.
+        if (!connected && !usb) {
+            if (offer_ != kNoStartClose && completions != atClose_) {
+                if (offer_ == kStartAckOnly) legacyUsed_ = true;
+                else proactiveUsed_ = true;
+                return Retry;
+            }
+            if (!expired) return Waiting;
+        }
+        reset();
+        return connected ? Connected : usb ? Usb : TimedOut;
+    }
+
+private:
+    unsigned atClose_;
+    WifiStartClose offer_;
+    bool legacyUsed_, proactiveUsed_;
+};
 
 // After a successful handshake keep the RFCOMM link open and serviced: answers WifiPingRequest, repeats
 // the AP info if the phone asks again, logs everything else. Waits up to timeout_ms for data.

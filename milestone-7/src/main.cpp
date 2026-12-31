@@ -1255,6 +1255,7 @@ static void* wirelessThread(void*) {
     const char* cfg = getenv("NBT_AP_CFG");
     if (cfg && !*cfg) cfg = NULL;
     int apIdx = 0, apNoJoin = 0;
+    nbt::WifiJoinWait join;
     std::string apShown;
     const char* ifn = getenv("NBT_AP_IF");
     if (!ifn || !*ifn) ifn = "uap0";
@@ -1300,7 +1301,7 @@ static void* wirelessThread(void*) {
     bool usbHeld = false;       // a phone is on the USB cable (NBT_USB=1): wireless steps aside
     while (g_running) {
         // Nothing to do while a projection session is running; re-arm after it ends.
-        if (g_sessionActive) { idleWait = false; g_btIdleSince = 0; sleep(1); continue; }
+        if (g_sessionActive) { join.reset(); idleWait = false; g_btIdleSince = 0; sleep(1); continue; }
 
         // Watch the access point while idle (every ~2 s): when it comes back after being off, the car was switched
         // off and on again under us -> refresh the firewall and the listener before the phone tries again.
@@ -1309,6 +1310,7 @@ static void* wirelessThread(void*) {
             if (st >= 0 && st != apState) {
                 if (st == 0) printf("[Wireless] %s has no IP address: the car's Wi-Fi access point is off\n", pollIfn);
                 else if (apState == 0) {
+                    join.reset();
                     recoverWifiPath("the car's Wi-Fi access point came back");
                     idleWait = false; g_btIdleSince = 0;   // the car woke up: start the re-registration schedule from its first step
                 }
@@ -1327,7 +1329,7 @@ static void* wirelessThread(void*) {
                                                  "wireless Android Auto available");
             usbHeld = usbPhone;
         }
-        if (usbPhone) { idleWait = false; g_btIdleSince = 0; usleep(500000); continue; }
+        if (usbPhone) { join.reset(); idleWait = false; g_btIdleSince = 0; usleep(500000); continue; }
 
         // No Wi-Fi hotspot config: do not open the phone's Bluetooth links (we would only close them again) and do
         // not re-register the Bluetooth service; look for the config again every kApCfgRecheckSec.
@@ -1551,10 +1553,9 @@ static void* wirelessThread(void*) {
         const bool automaticMode = !me || !*me;
         if (!automaticMode) mode = atoi(me);
         logStations("before handshake");
-        bool ackOnly = false;
-        bool ok = nbt::runWirelessHandshake(fd, ap, g_aaPort, 10000, mode, &ackOnly);
-        const bool legacyFallback = automaticMode && mode == 0 && ackOnly;
-        const unsigned sppAtClose = legacyFallback ? nbt::sppCompletions() : 0;
+        nbt::WifiStartClose closed;
+        bool ok = nbt::runWirelessHandshake(fd, ap, g_aaPort, 10000, mode, &closed);
+        if (ok) join.begin(automaticMode, mode, closed, nbt::sppCompletions());
         if (!ok && nbt::lastLinkForeign()) {
             g_btLink = 0;
             close(fd);
@@ -1604,25 +1605,27 @@ static void* wirelessThread(void*) {
             g_btLink = 0;
             close(fd);
             if (!pinned) noteSppDirection(dev, nbt::lastLinkSpokeWpp() || everActive);
-            // A phone that joined the Wi-Fi usually drops Bluetooth before its TCP connect arrives: give it a
-            // few seconds before counting this as a "never joined" try.
-            if (toUsb) continue;       // not a failed wireless try: no recovery, no passphrase rotation
+            // Allow time for DHCP after Bluetooth closes. A fresh incoming SPP link
+            // can mean the phone has already started its next attempt.
             const int joinWait = wifiJoinWaitS();
-            // A phone with cached credentials can connect after just the start ACK (#427).
-            // If it opens another SPP link instead, serve that retry in proactive mode
-            // (s_fails was reset above). No AP info was sent, so don't rotate keys or rebind.
-            bool retry = false;
-            for (int w = 0; !everActive && g_running; ++w) {
-                if (wirelessSessionActive()) { everActive = true; break; }
-                if (legacyFallback && nbt::sppCompletions() != sppAtClose) { retry = true; break; }
-                if (w >= joinWait * 5) break;   // check both events after the last sleep too
+            nbt::WifiJoinWait::Result result = nbt::WifiJoinWait::Waiting;
+            for (int w = 0; g_running; ++w) {
+                const unsigned completions = nbt::sppCompletions();
+                nbt::UsbAccessory* cable = g_usb;
+                result = join.poll(completions, everActive || wirelessSessionActive(),
+                                   toUsb || (cable && cable->phonePresent()), w >= joinWait * 5);
+                if (result != nbt::WifiJoinWait::Waiting) break;
                 usleep(200000);
             }
             if (!g_running) break;
-            if (retry) {
-                printf("[Wireless] phone reopened SPP after legacy start ACK without AP info: retrying proactively\n");
+            if (result == nbt::WifiJoinWait::Usb) continue;
+            if (result == nbt::WifiJoinWait::Retry) {
+                // s_fails was reset above. Serve this link in mode 2 without
+                // re-registering Bluetooth, rebinding TCP or rotating credentials.
+                printf("[Wireless] SPP reopened after mode %d start ACK before TCP: retrying proactively\n", mode);
                 continue;
             }
+            everActive = result == nbt::WifiJoinWait::Connected;
             if (!everActive) {
                 ++g_noJoinRun;
                 printf("[Wireless] phone did not connect within %d s of closing Bluetooth (%d of %d in a row before iDrive "

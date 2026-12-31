@@ -411,8 +411,8 @@ static int handleMsg(int fd, uint16_t id, const std::vector<uint8_t>& pl, const 
     return 0;
 }
 
-bool runWirelessHandshake(int fd, const ApInfo& ap, uint16_t port, int timeout_ms, int mode, bool* ackOnly) {
-    if (ackOnly) *ackOnly = false;
+bool runWirelessHandshake(int fd, const ApInfo& ap, uint16_t port, int timeout_ms, int mode, WifiStartClose* closed) {
+    if (closed) *closed = kNoStartClose;
     static const char* const kModeName[3] = { "legacy", "version-first", "proactive-info" };
     if (mode < 0 || mode > 2) mode = 0;
     printf("[Wireless] handshake mode %d (%s)\n", mode, kModeName[mode]);
@@ -471,7 +471,7 @@ bool runWirelessHandshake(int fd, const ApInfo& ap, uint16_t port, int timeout_m
             // accepted the start. Closing right after WifiInfoResponse, with no accept, is the
             // warm-boot failure: the phone never joins. Treat that as a failed handshake.
             if (startAcked) {
-                if (ackOnly) *ackOnly = !sentInfo;
+                if (closed) *closed = sentInfo ? kStartAckWithInfo : kStartAckOnly;
                 // Accepted the start, then closed BT = joining Wi-Fi, not a failure (mode 0 too, where sentInfo is false).
                 printf("[Wireless] phone closed Bluetooth after accepting the Wi-Fi start (joining)\n");
                 return true;
