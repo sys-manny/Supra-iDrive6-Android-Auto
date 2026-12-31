@@ -75,12 +75,14 @@ extern const size_t kApCfgPathCount;
 // Env overrides: NBT_AP_IP, NBT_AP_BSSID.
 void fillApNetworkInfo(const char* ifname, ApInfo& ap);
 
-// Blocking handshake on an already-open RFCOMM stream (fd). Returns true when the
-// phone reports WifiConnectStatus == 0 (SUCCESS). timeout_ms bounds each read wait.
+// Blocking handshake on an already-open RFCOMM stream (fd). True includes a phone
+// closing Bluetooth after accepting the start. ackOnly reports that close when
+// no AP info was sent (the phone may have it cached). timeout_ms bounds each read wait.
 //   mode 0 = legacy (WifiStartRequest, then answer WifiInfoRequest)           -- what WAAD does
 //   mode 1 = version-first (empty WifiVersionRequest, then WifiStartRequest)  -- what openauto does
 //   mode 2 = proactive (WifiStartRequest, then WifiInfoResponse without waiting for the request)
-bool runWirelessHandshake(int fd, const ApInfo& ap, uint16_t port, int timeout_ms, int mode = 0);
+bool runWirelessHandshake(int fd, const ApInfo& ap, uint16_t port, int timeout_ms, int mode = 0,
+                          bool* ackOnly = NULL);
 
 // After a successful handshake keep the RFCOMM link open and serviced: answers WifiPingRequest, repeats
 // the AP info if the phone asks again, logs everything else. Waits up to timeout_ms for data.

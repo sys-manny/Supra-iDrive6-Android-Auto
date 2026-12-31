@@ -36,6 +36,29 @@ static void* phone(void*) {
     return NULL;
 }
 
+// The phone closes its write side after the start response. Leave its read side
+// open so the real handshake can write the request (and, in mode 2, AP info).
+static void checkClose(const ApInfo& ap, int mode, bool ack, bool askInfo, bool expectAckOnly) {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    if (ack) {
+        std::vector<uint8_t> p;
+        wpp::putInt(p, 3, 0);
+        std::vector<uint8_t> f = wpp::frame(7, p);
+        assert(write(sv[1], &f[0], f.size()) == (ssize_t)f.size());
+    }
+    if (askInfo) {
+        std::vector<uint8_t> f = wpp::frame(2, std::vector<uint8_t>());
+        assert(write(sv[1], &f[0], f.size()) == (ssize_t)f.size());
+    }
+    assert(shutdown(sv[1], SHUT_WR) == 0);
+    bool ackOnly = !expectAckOnly;
+    assert(runWirelessHandshake(sv[0], ap, 52770, 2000, mode, &ackOnly) == ack);
+    assert(ackOnly == expectAckOnly);
+    close(sv[0]);
+    close(sv[1]);
+}
+
 int main() {
     // cfg parser
     FILE* c = fopen("t_iap2_wifi.cfg", "w");
@@ -54,6 +77,12 @@ int main() {
     bool ok = runWirelessHandshake(sv[0], ap, 52770, 2000);
     pthread_join(t, NULL);
     assert(ok);
+    close(sv[0]);
+    close(sv[1]);
+    checkClose(ap, 0, true, false, true);    // #427: cached credentials can still succeed
+    checkClose(ap, 0, true, true, false);    // answered a WifiInfoRequest
+    checkClose(ap, 2, true, false, false);   // already sent AP info
+    checkClose(ap, 2, false, false, false);  // no start ACK
     printf("test_wpp OK\n");
     return 0;
 }

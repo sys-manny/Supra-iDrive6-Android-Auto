@@ -128,6 +128,7 @@ int g_a2dpState = -1;
 // Last phone request of any kind (ServiceRequest / ...Complete / ...Error), under g_dirMx.
 bool g_askSeen = false;
 uint32_t g_askAt = 0;
+unsigned g_sppCompletions = 0;   // under g_dirMx, independent of direction learning
 bool g_reqErrListAsked = false;
 bool g_reqErrListPending = false;
 
@@ -226,6 +227,7 @@ void onGapData(DsiClient* c, uint32_t type, uint32_t id, uint32_t, const uint8_t
         if (sppRequestHolds(svc)) {        // only the Android Auto serial link holds re-registration, not A2DP/HFP
             g_askSeen = true;
             g_askAt = nowSec;
+            if (id == kInfServiceRequestComplete && r.ok()) ++g_sppCompletions;
         }
         if (id != kInfServiceRequestError && g_dirMode != 0) g_dir.onPhoneRequest(svc, nowSec);
         pthread_mutex_unlock(&g_dirMx);
@@ -392,6 +394,13 @@ unsigned sppDirRequests() {
     unsigned r = g_dir.requestsSeen();
     pthread_mutex_unlock(&g_dirMx);
     return r;
+}
+
+unsigned sppCompletions() {
+    pthread_mutex_lock(&g_dirMx);
+    unsigned count = g_sppCompletions;
+    pthread_mutex_unlock(&g_dirMx);
+    return count;
 }
 
 bool sppPhoneAsking(unsigned* agoSec) {

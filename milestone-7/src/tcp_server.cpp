@@ -59,16 +59,18 @@ TcpServer::TcpServer(uint16_t port)
       has_active_client_(false),
       client_callback_(NULL),
       client_user_data_(NULL),
-      rebind_(false),
       rebind_why_(NULL),
+      offered_ip_(0),
       sel_errs_(0),
       last_err_(0),
       accepts_(0),
       aaNetCount_(0) {
+    pthread_mutex_init(&rebind_mx_, NULL);
 }
 
 TcpServer::~TcpServer() {
     stop();
+    pthread_mutex_destroy(&rebind_mx_);
 }
 
 void TcpServer::notifySessionEnded() {
@@ -211,6 +213,49 @@ int TcpServer::openListener() {
     return fd;
 }
 
+void TcpServer::requestRebind(const char* why, const char* offeredIp) {
+    struct in_addr ip;
+    uint32_t offered = offeredIp && inet_aton(offeredIp, &ip) ? ip.s_addr : 0;
+    pthread_mutex_lock(&rebind_mx_);
+    if (!rebind_why_ || offered_ip_) {   // never downgrade a pending AP restart
+        rebind_why_ = why;
+        offered_ip_ = offered;
+    }
+    pthread_mutex_unlock(&rebind_mx_);
+}
+
+// A phone taking its time to join is not evidence of a broken listener. Closing it
+// under the next handshake can lose a queued connection or leave the AP address
+// busy (#341), with our replacement listening on the wildcard and accepting nothing.
+static bool listeningAt(int fd, uint32_t ip, uint16_t port) {
+    if (fd < 0 || !ip) return false;
+    sockaddr_in local;
+    socklen_t len = sizeof(local);
+    if (getsockname(fd, reinterpret_cast<sockaddr*>(&local), &len) != 0 ||
+        len < sizeof(local) || local.sin_family != AF_INET ||
+        local.sin_addr.s_addr != ip || local.sin_port != htons(port)) return false;
+
+    int listening = 0;
+    len = sizeof(listening);
+    return getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) == 0 && listening != 0;
+}
+
+void TcpServer::handleRebindRequest() {
+    pthread_mutex_lock(&rebind_mx_);
+    const char* why = rebind_why_;
+    uint32_t offered = offered_ip_;
+    rebind_why_ = NULL;
+    pthread_mutex_unlock(&rebind_mx_);
+    if (!why) return;
+
+    if (!sel_errs_ && listeningAt(server_fd_, offered, port_)) {
+        refreshAaNets();
+        printf("[TcpServer] keeping listener on offered Wi-Fi address, port %u (%s)\n", (unsigned)port_, why);
+        return;
+    }
+    rebindNow(why);
+}
+
 // Runs on the accept thread only (the only user of server_fd_ while running).
 void TcpServer::rebindNow(const char* why) {
     int old = server_fd_;
@@ -292,10 +337,7 @@ void TcpServer::acceptLoop() {
         sockaddr_in client_addr;
         socklen_t client_len = sizeof(client_addr);
 
-        if (rebind_) {
-            rebind_ = false;
-            rebindNow(rebind_why_);
-        }
+        handleRebindRequest();
         // Poll with a timeout instead of blocking in accept(): closing a listening
         // socket does not reliably wake a thread blocked in accept() on QNX, which
         // made stop() (and therefore Ctrl+C) hang in pthread_join.

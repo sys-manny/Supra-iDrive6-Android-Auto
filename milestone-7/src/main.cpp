@@ -1169,7 +1169,7 @@ static void* wfdWatchThread(void*) {
     return NULL;
 }
 
-static void recoverWifiPath(const char* why) {
+static void recoverWifiPath(const char* why, const char* offeredIp = NULL) {
     // The car may have started its own Wi-Fi Direct group again: set ours again at the next link. Not within 60 s of
     // our own WFD_disable/enable, which can make wfd0 look switched off and on.
     if (g_wfdOwnApplied && monoSecs() - g_wfdOwnAt > 60) {
@@ -1182,7 +1182,7 @@ static void recoverWifiPath(const char* why) {
         printf("[Wireless] %s: 'pfctl -d' returned %d (%s)\n", why, rc,
                rc == 0 ? "the packet filter was ON again and is now off" : "packet filter already off");
     }
-    if (g_tcp) g_tcp->requestRebind(why);
+    if (g_tcp) g_tcp->requestRebind(why, offeredIp);
     fflush(stdout);
 }
 
@@ -1548,9 +1548,13 @@ static void* wirelessThread(void*) {
         static const int kOrder[3] = { 2, 0, 1 };
         int mode = kOrder[s_fails % 3];
         const char* me = getenv("NBT_WPP_MODE");
-        if (me && *me) mode = atoi(me);
+        const bool automaticMode = !me || !*me;
+        if (!automaticMode) mode = atoi(me);
         logStations("before handshake");
-        bool ok = nbt::runWirelessHandshake(fd, ap, g_aaPort, 10000, mode);
+        bool ackOnly = false;
+        bool ok = nbt::runWirelessHandshake(fd, ap, g_aaPort, 10000, mode, &ackOnly);
+        const bool legacyFallback = automaticMode && mode == 0 && ackOnly;
+        const unsigned sppAtClose = legacyFallback ? nbt::sppCompletions() : 0;
         if (!ok && nbt::lastLinkForeign()) {
             g_btLink = 0;
             close(fd);
@@ -1604,9 +1608,20 @@ static void* wirelessThread(void*) {
             // few seconds before counting this as a "never joined" try.
             if (toUsb) continue;       // not a failed wireless try: no recovery, no passphrase rotation
             const int joinWait = wifiJoinWaitS();
-            for (int w = 0; !everActive && g_running && w < joinWait * 5; ++w) {
-                if (wirelessSessionActive()) everActive = true;
-                else usleep(200000);
+            // A phone with cached credentials can connect after just the start ACK (#427).
+            // If it opens another SPP link instead, serve that retry in proactive mode
+            // (s_fails was reset above). No AP info was sent, so don't rotate keys or rebind.
+            bool retry = false;
+            for (int w = 0; !everActive && g_running; ++w) {
+                if (wirelessSessionActive()) { everActive = true; break; }
+                if (legacyFallback && nbt::sppCompletions() != sppAtClose) { retry = true; break; }
+                if (w >= joinWait * 5) break;   // check both events after the last sleep too
+                usleep(200000);
+            }
+            if (!g_running) break;
+            if (retry) {
+                printf("[Wireless] phone reopened SPP after legacy start ACK without AP info: retrying proactively\n");
+                continue;
             }
             if (!everActive) {
                 ++g_noJoinRun;
@@ -1614,7 +1629,7 @@ static void* wirelessThread(void*) {
                        "suggests pairing again)\n", joinWait, g_noJoinRun, kNoJoinHintTries);
                 if (g_noJoinRun >= kNoJoinHintTries)
                     g_noJoinAt = monoSecs();   // iDrive: "Phone not on Wi-Fi: forget phone in car, pair again"
-                recoverWifiPath("phone took the Wi-Fi details but did not connect");
+                recoverWifiPath("phone took the Wi-Fi details but did not connect", ap.ip.c_str());
             } else {
                 g_noJoinRun = 0;
             }

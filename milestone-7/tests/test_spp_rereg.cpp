@@ -2,11 +2,36 @@
 // Required Notice: Copyright (c) 2026 nanaisu - NBT-AAD (https://github.com/Sq00ky/Supra-iDrive6-Android-Auto)
 // Host test for src/spp_rereg.hpp: the re-registration schedule and the hold while the phone is asking.
 #include "spp_rereg.hpp"
+#include "bluetooth_manager.hpp"
+#include "fake_dsi_client.hpp"
 #include <assert.h>
 #include <stdio.h>
 using namespace nbt;
 
+static void serviceEvent(uint32_t id, const char* service) {
+    std::vector<uint8_t> p;
+    if (id == 0x80000009) DsiClient::putString(p, "phone");
+    DsiClient::putString(p, "00:00:00:00:00:00");
+    DsiClient::putString(p, service);
+    fake_dsi::data(id, &p[0], (uint32_t)p.size());
+}
+
 int main() {
+    // Only a new, completed SPP link should interrupt a legacy Wi-Fi join wait.
+    BluetoothManager bt;
+    assert(bt.registerAndroidAutoSdp());
+    fake_dsi::attach();
+    serviceEvent(0x8000000a, "SPP");
+    unsigned atClose = sppCompletions();
+    serviceEvent(0x80000009, "SPP");
+    serviceEvent(0x8000000b, "SPP");
+    serviceEvent(0x8000000a, "A2DP_SOURCE");
+    serviceEvent(0x8000000a, "HFPGW");
+    assert(sppCompletions() == atClose);
+    serviceEvent(0x8000000a, "SPP");
+    assert(sppCompletions() == atClose + 1);
+    fake_dsi::detach();
+
     // Schedule: base interval for the first 2 minutes, then every 30 s; 0 = off; a long base stays as is.
     assert(sppReregIntervalSec(0, 5) == 5);
     assert(sppReregIntervalSec(23, 5) == 5);
